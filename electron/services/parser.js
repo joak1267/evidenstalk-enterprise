@@ -1,20 +1,8 @@
 const fs = require('fs');
 const readline = require('readline');
 const path = require('path');
-const crypto = require('crypto');
 const { db, logAudit } = require('../database');
-
-// Calcula el Hash SHA-256 de un archivo para verificar su integridad (Cadena de Custodia)
-function calculateFileHash(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
-    
-    stream.on('data', (data) => hash.update(data));
-    stream.on('end', () => resolve(hash.digest('hex')));
-    stream.on('error', (err) => reject(err));
-  });
-}
+const { calculateFileHash } = require('./forensicUtils');
 
 async function parseAndImportChat(folderPath) {
   console.log(`🔒 eVidensTalk: Iniciando protocolo de ingesta segura en: ${folderPath}`);
@@ -116,48 +104,59 @@ async function parseAndImportChat(folderPath) {
         }
 
         let dateStr, timeStr, sender, content;
+        let isSystemMessage = false; // <-- NUEVO: Bandera para controlar si es evento de WhatsApp
         
         if (match.length === 5) {
           [_, dateStr, timeStr, sender, content] = match;
         } else {
           [_, dateStr, timeStr, content] = match;
-          sender = 'Sistema'; 
+          sender = 'SYSTEM_EVENT'; // <-- NUEVO: Etiqueta universal en vez de "Sistema" para detectarlo fácil en React
+          isSystemMessage = true;
         }
 
-        // --- DETECCIÓN DE ARCHIVOS (Evidencia Multimedia) ---
+        // --- DETECCIÓN DE ARCHIVOS (Evidencia Multimedia MULTI-IDIOMA) ---
         let mediaType = 'text';
         let mediaPath = null;
-        
-        // Extraemos el posible nombre del archivo
-        let potentialFileName = content.split(' (archivo adjunto)')[0].split(' (file attached)')[0].trim();
-
-        if (allFiles.includes(potentialFileName)) {
-          const ext = path.extname(potentialFileName).toLowerCase();
-          const fullPath = path.join(folderPath, potentialFileName).replace(/\\/g, '/');
-          
-          if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) mediaType = 'image';
-          else if (['.opus', '.mp3', '.ogg', '.m4a', '.wav'].includes(ext)) mediaType = 'audio';
-          else if (['.mp4', '.mov', '.avi', '.mkv'].includes(ext)) mediaType = 'video';
-          else if (['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.csv'].includes(ext)) mediaType = 'document';
-          
-          if (mediaType !== 'text') {
-            mediaPath = fullPath;
-          }
-        }
-
-        // 🔥 MAGIA UX: LIMPIEZA DEL TEXTO BASURA EN LA BASE DE DATOS 🔥
         let cleanedContent = content;
-        if (mediaType !== 'text') {
-          const suffixes = [
-            `${potentialFileName} (archivo adjunto)`, 
-            `${potentialFileName} (file attached)`, 
-            `Archivo adjunto: ${potentialFileName}`, 
-            potentialFileName
-          ];
+        
+        // Si es un mensaje de sistema, no buscamos archivos adjuntos
+        if (!isSystemMessage) {
+          // <-- NUEVO: Regex para detectar "archivo adjunto" en ES, EN y PT
+          const attachmentRegex = / \(archivo adjunto\)|\(file attached\)|\(arquivo anexado\)/i;
           
-          for (const suffix of suffixes) {
-            if (cleanedContent.includes(suffix)) {
-              cleanedContent = cleanedContent.replace(suffix, '').trim();
+          // Extraemos el posible nombre del archivo soportando múltiples idiomas
+          let potentialFileName = content.split(attachmentRegex)[0].trim();
+
+          if (allFiles.includes(potentialFileName)) {
+            const ext = path.extname(potentialFileName).toLowerCase();
+            const fullPath = path.join(folderPath, potentialFileName).replace(/\\/g, '/');
+            
+            if (['.jpg', '.jpeg', '.png', '.gif', '.webp'].includes(ext)) mediaType = 'image';
+            else if (['.opus', '.mp3', '.ogg', '.m4a', '.wav'].includes(ext)) mediaType = 'audio';
+            else if (['.mp4', '.mov', '.avi', '.mkv'].includes(ext)) mediaType = 'video';
+            else if (['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt', '.csv'].includes(ext)) mediaType = 'document';
+            
+            if (mediaType !== 'text') {
+              mediaPath = fullPath;
+            }
+          }
+
+          // 🔥 MAGIA UX: LIMPIEZA DEL TEXTO BASURA EN LA BASE DE DATOS 🔥
+          if (mediaType !== 'text') {
+            const suffixes = [
+              `${potentialFileName} (archivo adjunto)`, 
+              `${potentialFileName} (file attached)`, 
+              `${potentialFileName} (arquivo anexado)`, // <-- Soporte Portugués
+              `Archivo adjunto: ${potentialFileName}`, 
+              `File attached: ${potentialFileName}`,    // <-- Soporte Inglés
+              `Arquivo anexado: ${potentialFileName}`,  // <-- Soporte Portugués
+              potentialFileName
+            ];
+            
+            for (const suffix of suffixes) {
+              if (cleanedContent.includes(suffix)) {
+                cleanedContent = cleanedContent.replace(suffix, '').trim();
+              }
             }
           }
         }
@@ -167,7 +166,7 @@ async function parseAndImportChat(folderPath) {
           timestamp: `${dateStr} ${timeStr}`,
           sender_name: sender,
           content_text: cleanedContent, // <-- Se guarda limpio para siempre
-          media_type: mediaType,
+          media_type: isSystemMessage ? 'system' : mediaType, // <-- Asigna 'system' si es del sistema
           local_media_path: mediaPath
         };
 
