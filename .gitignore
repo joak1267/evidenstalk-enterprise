@@ -33,6 +33,7 @@ build/
 .env
 .env.local
 .env.*
+!.env.example
 
 # --- TEMPORALES DE SQLITE ---
 data/*.db-shm

@@ -1,7 +1,16 @@
 // src/supabase.js
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = 'https://ateaphbfxnwnqprydbaz.supabase.co';
-const supabaseKey = 'sb_publishable_9L6CfrCtUKJ4-BIQb1imtA_NzkWtjqk';
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
+const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
-export const supabase = createClient(supabaseUrl, supabaseKey);
+if (!supabaseUrl || !supabaseKey) {
+  console.warn(
+    'Faltan variables de entorno VITE_SUPABASE_URL o VITE_SUPABASE_ANON_KEY. Revisa .env.example.'
+  );
+}
+
+export const supabase = createClient(
+  supabaseUrl || 'https://your-project.supabase.co',
+  supabaseKey || 'your-anon-key'
+);
