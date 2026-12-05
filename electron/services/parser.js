@@ -1,10 +1,22 @@
 const fs = require('fs');
+const os = require('os');
 const readline = require('readline');
 const path = require('path');
 const { db, logAudit } = require('../database');
-const { calculateFileHash } = require('./forensicUtils');
+const { calculateFileHash, safeExtractZip } = require('./forensicUtils');
 
-async function parseAndImportChat(folderPath) {
+async function parseAndImportChat(inputPath) {
+  let folderPath = inputPath;
+  if (fs.existsSync(inputPath) && fs.statSync(inputPath).isFile() && inputPath.toLowerCase().endsWith('.zip')) {
+    const extractDir = path.join(os.tmpdir(), `evidens_zip_${Date.now()}`);
+    try {
+      safeExtractZip(inputPath, extractDir);
+      folderPath = extractDir;
+    } catch (zipErr) {
+      return { success: false, error: 'Error al descomprimir ZIP forense: ' + zipErr.message };
+    }
+  }
+
   console.log(`🔒 eVidensTalk: Iniciando protocolo de ingesta segura en: ${folderPath}`);
 
   const allFiles = fs.readdirSync(folderPath);

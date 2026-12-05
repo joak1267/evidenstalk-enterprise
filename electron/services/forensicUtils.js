@@ -1,5 +1,7 @@
 const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -29,6 +31,130 @@ function calculateFileHash(filePath) {
 }
 
 /**
+ * Verifica la cadena de custodia re-calculando el SHA-256 del archivo fuente
+ * y comparándolo en tiempo constante contra el hash registrado al importar.
+ */
+async function verifyFileIntegrity(filePath, expectedHash) {
+  const actualHash = await calculateFileHash(filePath);
+  const expectedBuf = Buffer.from(String(expectedHash || '').toLowerCase(), 'utf8');
+  const actualBuf = Buffer.from(actualHash.toLowerCase(), 'utf8');
+  const intact =
+    expectedBuf.length === actualBuf.length &&
+    expectedBuf.length === 64 &&
+    crypto.timingSafeEqual(expectedBuf, actualBuf);
+
+  return {
+    intact,
+    status: intact ? 'ÍNTEGRO' : 'ALTERADO',
+    expectedHash: String(expectedHash || '').toLowerCase(),
+    actualHash,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Valida que una ruta de entrada dentro de un .zip no escape del directorio destino (anti-Zip Slip).
+ */
+function assertSafeZipEntryPath(destDir, entryName) {
+  const normalized = String(entryName || '').replace(/\\/g, '/');
+  if (!normalized || normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+    throw new Error(`Zip Slip bloqueado (ruta absoluta): ${entryName}`);
+  }
+  const resolvedBase = path.resolve(destDir);
+  const resolvedTarget = path.resolve(resolvedBase, normalized);
+  if (
+    resolvedTarget !== resolvedBase &&
+    !resolvedTarget.startsWith(resolvedBase + path.sep)
+  ) {
+    throw new Error(`Zip Slip bloqueado (path traversal): ${entryName}`);
+  }
+  return resolvedTarget;
+}
+
+/**
+ * Extrae un archivo .zip de exportación de WhatsApp (métodos Store 0 y Deflate 8)
+ * sin dependencias externas, con protección anti-Zip Slip y límite anti-Zip Bomb.
+ */
+function safeExtractZip(zipPath, destDir, maxTotalBytes = 250 * 1024 * 1024) {
+  const buf = fs.readFileSync(zipPath);
+  fs.mkdirSync(destDir, { recursive: true });
+
+  // Buscar End of Central Directory (EOCD: 0x06054b50)
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minOffset; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('Archivo ZIP inválido o corrupto (EOCD no encontrado).');
+  }
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+
+  let cursor = cdOffset;
+  let totalExtracted = 0;
+  const extractedFiles = [];
+
+  for (let i = 0; i < totalEntries; i++) {
+    if (buf.readUInt32LE(cursor) !== 0x02014b50) {
+      throw new Error('Cabecera de directorio central ZIP inválida.');
+    }
+    const method = buf.readUInt16LE(cursor + 10);
+    const compSize = buf.readUInt32LE(cursor + 20);
+    const uncompSize = buf.readUInt32LE(cursor + 24);
+    const nameLen = buf.readUInt16LE(cursor + 28);
+    const extraLen = buf.readUInt16LE(cursor + 30);
+    const commentLen = buf.readUInt16LE(cursor + 32);
+    const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+
+    const entryName = buf.toString('utf8', cursor + 46, cursor + 46 + nameLen);
+    cursor += 46 + nameLen + extraLen + commentLen;
+
+    const targetPath = assertSafeZipEntryPath(destDir, entryName);
+    if (entryName.endsWith('/') || entryName.endsWith('\\')) {
+      fs.mkdirSync(targetPath, { recursive: true });
+      continue;
+    }
+
+    if (totalExtracted + uncompSize > maxTotalBytes) {
+      throw new Error(`Límite de seguridad anti-Zip Bomb excedido (${maxTotalBytes} bytes).`);
+    }
+
+    if (buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error(`Cabecera local inválida para ${entryName}.`);
+    }
+    const localNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const rawSlice = buf.subarray(dataStart, dataStart + compSize);
+
+    let fileData;
+    if (method === 0) {
+      fileData = rawSlice;
+    } else if (method === 8) {
+      fileData = zlib.inflateRawSync(rawSlice);
+    } else {
+      throw new Error(`Método de compresión ZIP no soportado (${method}) en ${entryName}.`);
+    }
+
+    totalExtracted += fileData.length;
+    if (totalExtracted > maxTotalBytes) {
+      throw new Error(`Límite de seguridad anti-Zip Bomb excedido (${maxTotalBytes} bytes).`);
+    }
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(targetPath, fileData);
+    extractedFiles.push(targetPath);
+  }
+
+  return extractedFiles;
+}
+
+/**
  * Parser de fechas forense tolerante a formato ISO DB y formato WhatsApp (D/M/YYYY HH:MM).
  */
 function parseArgDate(dateStr) {
@@ -36,7 +162,6 @@ function parseArgDate(dateStr) {
   try {
     const cleanStr = String(dateStr).replace(/\n/g, ' ').replace(',', '').trim();
 
-    // 1. Formato DB: YYYY-MM-DD HH:MM:SS
     const isoMatch = cleanStr.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):?(\d{2})?/);
     if (isoMatch) {
       return new Date(
@@ -49,7 +174,6 @@ function parseArgDate(dateStr) {
       ).getTime();
     }
 
-    // 2. Formato Argentino/WhatsApp: D/M/YYYY HH:MM
     const argMatch = cleanStr.match(
       /(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})[ ,]*(\d{1,2})?:?(\d{1,2})?:?(\d{1,2})?/
     );
@@ -64,7 +188,6 @@ function parseArgDate(dateStr) {
       return new Date(y, m, d, hr, min, sec).getTime();
     }
 
-    // 3. Fallback nativo
     return new Date(cleanStr).getTime() || 0;
   } catch {
     return 0;
@@ -145,6 +268,9 @@ module.exports = {
   escapeRegExp,
   escapeHtml,
   calculateFileHash,
+  verifyFileIntegrity,
+  assertSafeZipEntryPath,
+  safeExtractZip,
   parseArgDate,
   filterMessages,
 };
